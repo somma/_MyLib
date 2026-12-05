@@ -10,6 +10,7 @@
 #include <boost/array.hpp>
 #include <boost/bind/bind.hpp>
 #include <boost/asio.hpp>
+#include <boost/asio/deadline_timer.hpp>
 #include <chrono>
 
 #include "_MyLib/src/Win32Utils.h"
@@ -75,8 +76,7 @@ public:
     /// @return 에러가 발생하거나 요청이 실패한 경우 예외를 발생시킨다.
     void get_ntp_time()
     {
-        boost::asio::ip::udp::resolver::query query(boost::asio::ip::udp::v4(), _server, "ntp");
-        _resolver.async_resolve(query,
+        _resolver.async_resolve(boost::asio::ip::udp::v4(), _server, "ntp",
                                 boost::bind(&NTPClient::on_resolve, this,
                                             boost::asio::placeholders::error,
                                             boost::asio::placeholders::results));

@@ -54,7 +54,7 @@ public:
 		//
 		//	타이머 객체 생성 
 		//
-		_timer.expires_from_now(std::chrono::seconds(this->_interval));
+		_timer.expires_after(std::chrono::seconds(this->_interval));
 		_timer.async_wait(boost::bind(&SteadyTimer::internal_callback,
 									 this,
 									 boost::asio::placeholders::error,
@@ -65,7 +65,7 @@ public:
 		//	백그라운드 태스크를 만들어서 실행한다. 
 		// 
 		_timer_task = Concurrency::create_task([&]()->void {
-			_io_service.reset();
+			_io_service.restart();
 			_io_service.run();
 			log_info "returned" log_end;
 		});
@@ -118,7 +118,7 @@ private:
 					//
 					//	타이머 재 시작
 					//				
-					timer.expires_from_now(std::chrono::seconds(this->_interval));
+					timer.expires_after(std::chrono::seconds(this->_interval));
 					timer.async_wait(boost::bind(&SteadyTimer::internal_callback,
 												 this,
 												 boost::asio::placeholders::error,
@@ -139,7 +139,7 @@ private:
 			{
 				//	에러가 나도 running 상태일때만 타이머를 재시작한다. 
 				log_err "timer error, err=0x%08x", error.value() log_end;
-				timer.expires_from_now(std::chrono::seconds(1));
+				timer.expires_after(std::chrono::seconds(1));
 				timer.async_wait(boost::bind(&SteadyTimer::internal_callback,
 											 this,
 											 boost::asio::placeholders::error,
@@ -154,7 +154,7 @@ private:
 	DWORD_PTR _tag;
 	SteadyTimerCallback _callback;
 
-	boost::asio::io_service _io_service;
+	boost::asio::io_context _io_service;
 	boost::asio::steady_timer _timer;
 	concurrency::task<void> _timer_task;
 } *PSteadyTimer;
