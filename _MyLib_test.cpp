@@ -110,6 +110,7 @@ bool test_NameConverter_get_canon_name();
 bool test_NameConverter_dosname_to_devicename();
 bool test_NameConverter_table();
 bool test_NameConverter_failed_reload_keeps_state();
+bool test_NameConverter_globalroot_open();
 
 extern bool test_NtCreateFile();
 extern bool test_wmi_client();
@@ -2766,9 +2767,11 @@ bool test_NameConverter_table()
 		{ L"\\Device\\HarddiskVolume7\\x", false, nullptr, false, false },
 		{ L"\\Device\\HarddiskVolume", false, nullptr, false, false },
 
-		// shadow copies are returned as they are
-		{ L"\\Device\\HarddiskVolumeShadowCopy2\\x", true, L"\\Device\\HarddiskVolumeShadowCopy2\\x", false, false },
-		{ L"\\Device\\HarddiskVolumeShadowCopy222", true, L"\\Device\\HarddiskVolumeShadowCopy222", false, false },
+		// shadow copies become \\?\GLOBALROOT paths that CreateFileW opens;
+		// a bare `\Device\...` would be read as a path on the current drive
+		{ L"\\Device\\HarddiskVolumeShadowCopy2\\x", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy2\\x", false, false },
+		{ L"\\Device\\HarddiskVolumeShadowCopy222", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy222", false, false },
+		{ L"\\device\\harddiskvolumeshadowcopy3\\Windows\\X.exe", true, L"\\\\?\\GLOBALROOT\\device\\harddiskvolumeshadowcopy3\\Windows\\X.exe", false, false },
 
 		// \SystemRoot, \??\, system32\, root-relative paths
 		{ L"\\SystemRoot\\x", true, L"c:\\windows\\x", false, false },
@@ -2790,28 +2793,39 @@ bool test_NameConverter_table()
 		{ L"\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x", true, L"\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x", false, false },
 		{ L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x", false, false },
 		{ L"\\\\?\\GLOBALROOT\\Device\\Mup\\srv\\share\\x", true, L"\\\\?\\GLOBALROOT\\Device\\Mup\\srv\\share\\x", true, false },
+		{ L"\\\\.\\GLOBALROOT\\Device\\Mup\\s\\x", true, L"\\\\.\\GLOBALROOT\\Device\\Mup\\s\\x", true, false },
+		{ L"\\\\?\\GLOBALROOT\\??\\UNC\\s\\x", true, L"\\\\?\\GLOBALROOT\\??\\UNC\\s\\x", true, false },
+		{ L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy2\\x", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy2\\x", false, false },
 		{ L"\\\\", true, L"\\\\", false, false },
+		{ L"\\\\?", true, L"\\\\?", false, false },
+		{ L"\\\\.", true, L"\\\\.", false, false },
 
 		// mup and network provider devices
 		{ L"\\Device\\Mup\\192.168.0.1\\x", true, L"\\\\192.168.0.1\\x", true, false },
 		{ L"\\Device\\MUP\\192.168.0.1\\x", true, L"\\\\192.168.0.1\\x", true, false },
 		{ L"\\device\\mup\\192.168.0.1\\x", true, L"\\\\192.168.0.1\\x", true, false },
-		{ L"\\Device\\Mup", true, L"\\\\", true, false },
+		{ L"\\Device\\Mup", false, nullptr, true, false },		// no server: not a file path
+		{ L"\\Device\\Mup\\", false, nullptr, true, false },
 		{ L"\\Device\\MupX\\a", false, nullptr, false, false },
 		{ L"\\Device\\LanmanRedirectorFoo\\a", false, nullptr, false, false },
 		{ L"\\Device\\LanmanRedirector\\;Z:0000000000012345\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
 		{ L"\\device\\lanmanredirector\\;z:0000000000012345\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
 		{ L"\\Device\\LanmanRedirector\\;Z:0000000000012345", false, nullptr, true, false },
-		{ L"\\Device\\WebDavRedirector\\192.168.0.1\\DavWWWRoot\\", true, L"\\\\192.168.0.1\\DavWWWRoot\\", true, false },
-		{ L"\\Device\\RdpDr\\;:1\\192.168.59.134\\IPC$\\", true, L"\\\\192.168.59.134\\IPC$\\", true, false },
-		{ L"\\Device\\Mup\\; Csc\\.\\.\\", true, L"\\Device\\Csc\\.\\.\\", true, false },
-		{ L"\\Device\\Mup\\;          WebDavRedirector\\", true, L"\\Device\\WebDavRedirector\\", true, false },
-		{ L"\\Device\\Mup\\; RdpDr\\; :1\\192.168.59.134\\IPC$\\", true, L"\\\\192.168.59.134\\IPC$\\", true, false },
+		// mup output is lowercased (existing behaviour); results that are still
+		// NT device paths are returned in the \\?\GLOBALROOT form
+		{ L"\\Device\\WebDavRedirector\\192.168.0.1\\DavWWWRoot\\", true, L"\\\\192.168.0.1\\davwwwroot\\", true, false },
+		{ L"\\Device\\RdpDr\\;:1\\192.168.59.134\\IPC$\\", true, L"\\\\192.168.59.134\\ipc$\\", true, false },
+		{ L"\\Device\\Mup\\; Csc\\.\\.\\", true, L"\\\\?\\GLOBALROOT\\Device\\csc\\.\\.\\", true, false },
+		{ L"\\Device\\Mup\\;          WebDavRedirector\\", true, L"\\\\?\\GLOBALROOT\\Device\\webdavredirector\\", true, false },
+		{ L"\\Device\\Mup\\; RdpDr\\; :1\\192.168.59.134\\IPC$\\", true, L"\\\\192.168.59.134\\ipc$\\", true, false },
 		{ L"\\Device\\Mup\\; LanmanRedirector\\; z:000000000008112d\\10.10.10.10\\dbg\\", true, L"\\\\10.10.10.10\\dbg\\", true, false },
 
 		// truncated mup paths fail instead of throwing
 		{ L"\\Device\\Mup\\;RdpDr\\;:1", false, nullptr, true, false },
 		{ L"\\Device\\Mup\\;   ", false, nullptr, true, false },
+		{ L"\\Device\\Mup\\;", false, nullptr, true, false },
+		{ L"\\Device\\Mup\\;\\", false, nullptr, true, false },
+		{ L"\\Device\\LanmanRedirector\\;Z:123\\", false, nullptr, true, false },
 
 		// unknown devices
 		{ L"\\Device\\Unknown\\aaaa.exe", false, nullptr, false, false },
@@ -2840,8 +2854,14 @@ bool test_NameConverter_table()
 		bool network = nc.is_network_path(c.in);
 		bool removable = nc.is_removable_drive(c.in);
 
+		// A successful result must never be root-relative (`\x`): CreateFileW
+		// would resolve it against the current drive.
+		bool root_relative = (true == ret && out.size() >= 1 && L'\\' == out[0] &&
+							  (out.size() < 2 || L'\\' != out[1]));
+
 		bool ok = (ret == c.ret) &&
-				  (true != c.ret || 0 == _wcsicmp(c.out, out.c_str())) &&
+				  (true != root_relative) &&
+				  (true != c.ret || 0 == wcscmp(c.out, out.c_str())) &&
 				  (network == c.network) &&
 				  (removable == c.removable);
 		if (true != ok)
@@ -2868,6 +2888,58 @@ bool test_NameConverter_table()
 		fail_count
 		log_end;
 	return 0 == fail_count;
+}
+
+/// @brief  Checks on this machine that CreateFileW opens a path of the form
+///         `\\?\GLOBALROOT\Device\<volume>\...`, the form get_canon_name returns
+///         for NT device paths it cannot map to a drive letter.
+///         Run with: mylib.exe /test_name_converter
+/// @return true when CreateFileW succeeds
+bool test_NameConverter_globalroot_open()
+{
+	wchar_t system_drive[MAX_PATH] = { 0 };
+	DWORD cch = GetEnvironmentVariableW(L"SystemDrive", system_drive, MAX_PATH);
+	if (0 == cch || cch >= MAX_PATH)
+	{
+		log_err "[FAIL] GetEnvironmentVariableW(SystemDrive) failed. gle=%u",
+			GetLastError()
+			log_end;
+		return false;
+	}
+
+	wchar_t device_name[MAX_PATH] = { 0 };
+	if (0 == QueryDosDeviceW(system_drive, device_name, MAX_PATH))
+	{
+		log_err "[FAIL] QueryDosDeviceW(%ws) failed. gle=%u",
+			system_drive,
+			GetLastError()
+			log_end;
+		return false;
+	}
+
+	std::wstring path = L"\\\\?\\GLOBALROOT";
+	path += device_name;
+	path += L"\\Windows\\System32\\kernel32.dll";
+
+	HANDLE file = CreateFileW(path.c_str(),
+							  FILE_READ_ATTRIBUTES,
+							  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+							  nullptr,
+							  OPEN_EXISTING,
+							  FILE_ATTRIBUTE_NORMAL,
+							  nullptr);
+	if (INVALID_HANDLE_VALUE == file)
+	{
+		log_err "[FAIL] CreateFileW(%ws) failed. gle=%u",
+			path.c_str(),
+			GetLastError()
+			log_end;
+		return false;
+	}
+	CloseHandle(file);
+
+	log_info "[pass] CreateFileW(%ws) opened", path.c_str() log_end;
+	return true;
 }
 
 /// @brief  A NameConverter whose load steps return fixed lists and may fail.
@@ -4609,8 +4681,9 @@ int _tmain(int argc, _TCHAR* argv[])
 
 				bool table_ok = test_NameConverter_table();
 				bool reload_ok = test_NameConverter_failed_reload_keeps_state();
+				bool open_ok = test_NameConverter_globalroot_open();
 				log_finalize();
-				return (table_ok && reload_ok) ? 0 : 1;
+				return (table_ok && reload_ok && open_ok) ? 0 : 1;
 			}
 			else
 			{

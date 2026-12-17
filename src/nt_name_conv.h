@@ -22,6 +22,7 @@
 
 #define _mup_path		L"\\Device\\Mup"
 #define _device_path	L"\\Device\\"
+#define _global_root_prefix	L"\\\\?\\GLOBALROOT"
 
 
 typedef class DosDeviceInfo
@@ -133,10 +134,27 @@ protected:
 	//	The load steps fill the given lists and leave the members alone, so a
 	//	failed reload keeps the previous state. Virtual so a test can make a
 	//	step fail.
+
+	/// @brief  Read %SystemDrive% and %SystemRoot%. A value that cannot be read
+	///         is left as it is.
+	/// @param  system_drive    in: the current value, out: %SystemDrive% in lowercase
+	/// @param  system_root     in: the current value, out: %SystemRoot% in lowercase
+	/// @return true always
 	virtual bool load_env_values(_Inout_ std::wstring& system_drive,
 								 _Inout_ std::wstring& system_root);
+
+	/// @brief  Build the drive letter to device name list of this machine.
+	/// @param  dos_devices     cleared, then filled with one entry per drive letter
+	/// @return true on success, false when the drive letters or a device name
+	///         cannot be read
 	virtual bool update_dos_device_prefixes(
 		_Out_ std::list<std::unique_ptr<DosDeviceInfo>>& dos_devices);
+
+	/// @brief  Build the network provider device list (`\Device\Mup` and the
+	///         providers in the registry NetworkProvider order).
+	/// @param  mup_devices     cleared, then filled with device names that have
+	///                         no trailing `\`
+	/// @return true on success, false when the provider list cannot be read
 	virtual bool update_mup_device_prefixes(_Out_ std::list<std::wstring>& mup_devices);
 } *PNameConverter;
 

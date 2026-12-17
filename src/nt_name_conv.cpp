@@ -17,6 +17,8 @@
 /// @brief  Remove the trailing `\` of a network provider device name
 ///         (`\Device\RdpDr\` -> `\Device\RdpDr`), so a prefix check can
 ///         require the boundary itself.
+/// @param  device_name     a network provider device name
+/// @return the name without trailing `\`
 static std::wstring normalize_mup_device_name(_In_ const std::wstring& device_name)
 {
 	std::wstring normalized = device_name;
@@ -31,6 +33,10 @@ static std::wstring normalize_mup_device_name(_In_ const std::wstring& device_na
 ///         character is `\` or the end of the string.
 ///         `\Device\Mup\a`, `\Device\Mup` match `\Device\Mup`;
 ///         `\Device\MupX\a` does not.
+/// @param  path    the NUL-terminated path to check
+/// @param  device  the device name, without a trailing `\`
+/// @return true when `path` starts with `device` at a `\` boundary;
+///         false otherwise, and always for an empty `device`
 static bool has_device_prefix(_In_ const wchar_t* path, _In_ const std::wstring& device)
 {
 	size_t len = device.size();
@@ -46,6 +52,8 @@ static bool has_device_prefix(_In_ const wchar_t* path, _In_ const std::wstring&
 ///         the third `\`, or the whole string when it has fewer.
 ///         `\Device\HarddiskVolume4\Windows` -> 23 (`\Device\HarddiskVolume4`)
 ///         `\Device\HarddiskVolume4`         -> 23
+/// @param  nt_name     the NUL-terminated NT name
+/// @return the number of characters before the third `\`
 static size_t device_part_length(_In_ const wchar_t* nt_name)
 {
 	uint32_t met_count = 0;
@@ -155,21 +163,25 @@ NameConverter::load_with(
 ///			\Program Files (x86) -> c:\Program Files (x86)
 ///
 ///			\Device\Mup\1.1.1.1\abc.exe -> \\1.1.1.1\abc.exe
-///			\Device\Unknown\aaaa.exe -> \Device\Unknown\aaaa.exe
+///			\Device\Unknown\aaaa.exe -> false (unknown device)
 ///			\device\lanmanredirector\;x:000000000008112d\192.168.153.144\sfr022\ -> \\192.168.153.144\sfr022\
 ///			\Device\Mup\192.168.153.144\sfr022\ -> \\192.168.153.144\sfr022\
 ///			\Device\WebDavRedirector\192.168.0.1\DavWWWRoot\ -> \\192.168.0.1\davwwwroot\
 ///			\Device\Mup\192.168.0.1\ -> \\192.168.0.1\
 ///			\Device\Mup\192.168.0.1\temp.*\ -> \\192.168.0.1\temp.*\
 ///			\Device\Mup\192.168.59.134\ADMIN$\PSEXESVC.EXE -> \\192.168.59.134\admin$\psexesvc.exe
-///			\Device\Mup\; Csc\.\.\ -> \Device\csc\.\.\
-///			\Device\Mup\;          WebDavRedirector\ -> \Device\webdavredirector\
-///			\Device\Mup\; WebDavRedirector\192.168.0.1\DavWWWRoot\ -> \Device\webdavredirector\192.168.0.1\davwwwroot\
+///			\Device\Mup\; Csc\.\.\ -> \\?\GLOBALROOT\Device\csc\.\.\
+///			\Device\Mup\;          WebDavRedirector\ -> \\?\GLOBALROOT\Device\webdavredirector\
+///			\Device\Mup\; WebDavRedirector\192.168.0.1\DavWWWRoot\ -> \\?\GLOBALROOT\Device\webdavredirector\192.168.0.1\davwwwroot\
+///			\Device\Mup, \Device\Mup\, \Device\Mup\;, \Device\LanmanRedirector\;Z:123\ -> false (no server)
 ///			\Device\Mup\; RdpDr\; :1\192.168.59.134\IPC$\ -> \\192.168.59.134\ipc$\
-///			\Device\Floppy0\temp\123.txt -> \Device\Floppy0\temp\123.txt
-///			\Device\CdRom0\temp\123.txt -> \Device\CdRom0\temp\123.txt
-///		
-///			\Device\HarddiskVolumeShadowCopy222 -> \Device\HarddiskVolumeShadowCopy222
+///			\Device\Floppy0\temp\123.txt -> false (unknown device)
+///
+///			\Device\HarddiskVolumeShadowCopy222 -> \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy222
+///
+///			A result that is still an NT device path is returned as
+///			`\\?\GLOBALROOT\Device\...` (casing kept), never as `\Device\...`:
+///			Win32 resolves a single leading `\` against the current drive.
 ///
 ///			\??\UNC\server\share\x -> \\server\share\x
 ///
@@ -202,7 +214,30 @@ NameConverter::get_canon_name(
 	//
 	if (true == lstrnicmp(file_name, L"\\device"))
 	{
-		return resolve_device_prefix(file_name, canonical_file_name);
+		std::wstring resolved;
+		if (true != resolve_device_prefix(file_name, resolved))
+		{
+			return false;
+		}
+
+		//
+		//	A result that is still an NT device path (shadow copy, `\Device\csc\`,
+		//	`\Device\webdavredirector\`) must not be returned as `\Device\...`:
+		//	Win32 reads a path with a single leading `\` against the current
+		//	drive (C:\Device\...), where anyone can create a decoy file.
+		//	`\\?\GLOBALROOT\Device\...` opens the device itself.
+		//
+		if (resolved.size() >= 1 && resolved[0] == L'\\' &&
+			(resolved.size() < 2 || resolved[1] != L'\\'))
+		{
+			canonical_file_name = _global_root_prefix;
+			canonical_file_name += resolved;
+		}
+		else
+		{
+			canonical_file_name = resolved;
+		}
+		return true;
 	}
 
 	//
@@ -366,8 +401,10 @@ NameConverter::is_removable_drive(
 ///
 ///			true : \Device\Mup\..., 등록된 network provider device (\Device\LanmanRedirector\...),
 ///			       \\server\share, \\?\UNC\..., \\.\UNC\..., \??\UNC\...,
-///			       \\?\GLOBALROOT\Device\Mup\...
-///			false: \\?\C:\, \\?\Volume{...}\, \\.\PhysicalDrive0, 그 밖의 \\?\GLOBALROOT\...
+///			       \\?\GLOBALROOT\Device\Mup\..., \\.\GLOBALROOT\Device\Mup\...,
+///			       \\?\GLOBALROOT\??\UNC\...
+///			false: \\?\C:\, \\?\Volume{...}\, \\.\PhysicalDrive0, \\?, \\.,
+///			       그 밖의 \\?\GLOBALROOT\... (shadow copy 포함)
 ///			network drive 로 매핑된 drive letter (Z:\) 는 판단하지 않는다.
 bool
 NameConverter::is_network_path(
@@ -378,34 +415,39 @@ NameConverter::is_network_path(
 	if (NULL == nt_name) return false;
 
 	//
-	//	UNC forms: \\?\UNC\server\share, \\.\UNC\server\share, \??\UNC\server\share
-	//
-	if (true == lstrnicmp(nt_name, L"\\\\?\\UNC\\") ||
-		true == lstrnicmp(nt_name, L"\\\\.\\UNC\\") ||
-		true == lstrnicmp(nt_name, L"\\??\\UNC\\"))
-	{
-		return true;
-	}
-
-	//
-	//	\\?\GLOBALROOT\Device\... is an NT device path behind a Win32 prefix:
-	//	check the device path. Other `\\?\` and `\\.\` paths (\\?\C:\,
-	//	\\?\Volume{...}\, \\.\PhysicalDrive0) are local. Any other `\\` path
-	//	is \\server\share.
+	//	\\?\GLOBALROOT\... and \\.\GLOBALROOT\... are NT paths behind a Win32
+	//	prefix: check the NT path. \\?\UNC\ and \\.\UNC\ are UNC. Other `\\?`
+	//	and `\\.` paths (\\?\C:\, \\?\Volume{...}\, \\.\PhysicalDrive0, `\\?`
+	//	alone) are local. Any other `\\` path is \\server\share.
 	//	A mapped drive letter (Z:\) is not checked here.
 	//
 	const wchar_t* device_path = nt_name;
-	if (true == lstrnicmp(nt_name, L"\\\\?\\GLOBALROOT\\"))
+	if (true == lstrnicmp(nt_name, L"\\\\?\\GLOBALROOT\\") ||
+		true == lstrnicmp(nt_name, L"\\\\.\\GLOBALROOT\\"))
 	{
-		device_path = &nt_name[wcslen(L"\\\\?\\GLOBALROOT")];
+		device_path = &nt_name[wcslen(_global_root_prefix)];
+	}
+	else if (true == lstrnicmp(nt_name, L"\\\\?\\UNC\\") ||
+			 true == lstrnicmp(nt_name, L"\\\\.\\UNC\\"))
+	{
+		return true;
 	}
 	else if (nt_name[0] == L'\\' && nt_name[1] == L'\\')
 	{
-		if ((nt_name[2] == L'?' || nt_name[2] == L'.') && nt_name[3] == L'\\')
+		if ((nt_name[2] == L'?' || nt_name[2] == L'.') &&
+			(nt_name[3] == L'\\' || nt_name[3] == L'\0'))
 		{
 			return false;
 		}
 		return (nt_name[2] != L'\0' && nt_name[2] != L'\\');
+	}
+
+	//
+	//	\??\UNC\server\share
+	//
+	if (true == lstrnicmp(device_path, L"\\??\\UNC\\"))
+	{
+		return true;
 	}
 
 	if (!load(false)) return false;
@@ -711,6 +753,7 @@ NameConverter::resolve_device_prefix(
 
 	//
 	// #0, \Device\HarddiskVolumeShadowCopy 라면 그대로 리턴한다.
+	//	get_canon_name() adds the `\\?\GLOBALROOT` prefix.
 	//
 	if (lstrnicmp(small_rfn.c_str(), L"\\Device\\HarddiskVolumeShadowCopy", true))
 	{
@@ -844,7 +887,28 @@ NameConverter::resolve_device_prefix(
 			return false;
 		}
 
-		resolved_file_name += mup_path.substr(pos, mup_path.size());
+		//	A name without a server or device after the prefix (`\Device\Mup`,
+		//	`\Device\Mup\;`, `\Device\Mup\;\`, `\Device\LanmanRedirector\;Z:123\`)
+		//	is not a file path: `\\` + `\x` needs a server name, `\Device\` + `x`
+		//	needs a device name.
+		std::wstring rest = mup_path.substr(pos, mup_path.size());
+		bool valid = true;
+		if (0 == resolved_file_name.compare(L"\\"))
+		{
+			valid = (rest.size() >= 2 && rest[0] == L'\\' && rest[1] != L'\\');
+		}
+		else if (0 == resolved_file_name.compare(_device_path))
+		{
+			valid = (true != rest.empty() && rest[0] != L'\\');
+		}
+		if (true != valid)
+		{
+			log_err "invalid mup path, nt_name=%ws", file_name log_end;
+			resolved_file_name.clear();
+			return false;
+		}
+
+		resolved_file_name += rest;
 		return true;
 	}
 
