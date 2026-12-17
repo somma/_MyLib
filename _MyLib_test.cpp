@@ -108,6 +108,9 @@ bool test_crc64();
 bool test_NameConverter_iterate();
 bool test_NameConverter_get_canon_name();
 bool test_NameConverter_dosname_to_devicename();
+bool test_NameConverter_table();
+bool test_NameConverter_failed_reload_keeps_state();
+bool test_NameConverter_globalroot_open();
 
 extern bool test_NtCreateFile();
 extern bool test_wmi_client();
@@ -1381,6 +1384,9 @@ bool test_bin_to_hex()
  * @endcode
  * @return
 **/
+// The str_to_xxx functions are deprecated; this test still checks them.
+#pragma warning(push)
+#pragma warning(disable: 4996)
 bool test_str_to_xxx()
 {
 	INT32	int32 = 0;
@@ -1482,6 +1488,7 @@ bool test_str_to_xxx()
 
 	return true;
 }
+#pragma warning(pop)
 
 /**
  * @brief
@@ -2712,6 +2719,319 @@ bool test_NameConverter_dosname_to_devicename()
 	}
 
     return true;
+}
+
+/// @brief  Load a NameConverter with a fixed machine state for the table tests.
+static void load_test_name_converter(_Inout_ NameConverter& nc)
+{
+	std::vector<DosDeviceInfo> dos_devices;
+	dos_devices.emplace_back(L"c:", L"\\Device\\HarddiskVolume3\\", DRIVE_FIXED, nullptr);
+	dos_devices.emplace_back(L"e:", L"\\Device\\HarddiskVolume4\\", DRIVE_REMOVABLE, nullptr);
+	dos_devices.emplace_back(L"f:", L"\\Device\\HarddiskVolume44", DRIVE_FIXED, nullptr);
+	dos_devices.emplace_back(L"g:", L"\\Device\\HarddiskVolume77\\", DRIVE_REMOVABLE, nullptr);
+
+	std::vector<std::wstring> mup_devices;
+	mup_devices.push_back(L"\\Device\\Mup");
+	mup_devices.push_back(L"\\Device\\LanmanRedirector");
+	mup_devices.push_back(L"\\Device\\WebDavRedirector");
+	mup_devices.push_back(L"\\Device\\RdpDr\\");	// a trailing `\` is removed on load
+
+	nc.load_with(L"c:", L"c:\\windows", dos_devices, mup_devices);
+}
+
+/// @brief  get_canon_name, is_network_path, is_removable_drive 를 고정된 장치 목록으로
+///         검사한다. 기계 상태에 기대지 않는다.
+///         실행: mylib.exe /test_name_converter
+bool test_NameConverter_table()
+{
+	struct name_case
+	{
+		const wchar_t* in;
+		bool ret;				// get_canon_name() 의 리턴값
+		const wchar_t* out;		// ret 가 true 일 때 기대값 (대소문자 무시)
+		bool network;			// is_network_path()
+		bool removable;			// is_removable_drive()
+	}
+	cases[] =
+	{
+		// dos devices
+		{ L"\\Device\\HarddiskVolume3\\x", true, L"c:\\x", false, false },
+		{ L"\\Device\\HarddiskVolume4\\x", true, L"e:\\x", false, true },
+		{ L"\\Device\\HarddiskVolume4", true, L"e:\\", false, true },
+		{ L"\\Device\\HarddiskVolume4\\", true, L"e:\\", false, true },
+		{ L"\\Device\\HarddiskVolume44\\x", true, L"f:\\x", false, false },
+		{ L"\\Device\\HarddiskVolume44", true, L"f:\\", false, false },
+		{ L"\\Device\\HarddiskVolume45\\x", false, nullptr, false, false },
+		{ L"\\Device\\HarddiskVolume77\\x", true, L"g:\\x", false, true },
+		{ L"\\Device\\HarddiskVolume7", false, nullptr, false, false },		// not Volume77
+		{ L"\\Device\\HarddiskVolume7\\x", false, nullptr, false, false },
+		{ L"\\Device\\HarddiskVolume", false, nullptr, false, false },
+
+		// shadow copies become \\?\GLOBALROOT paths that CreateFileW opens;
+		// a bare `\Device\...` would be read as a path on the current drive
+		{ L"\\Device\\HarddiskVolumeShadowCopy2\\x", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy2\\x", false, false },
+		{ L"\\Device\\HarddiskVolumeShadowCopy222", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy222", false, false },
+		{ L"\\device\\harddiskvolumeshadowcopy3\\Windows\\X.exe", true, L"\\\\?\\GLOBALROOT\\device\\harddiskvolumeshadowcopy3\\Windows\\X.exe", false, false },
+
+		// \SystemRoot, \??\, system32\, root-relative paths
+		{ L"\\SystemRoot\\x", true, L"c:\\windows\\x", false, false },
+		{ L"\\??\\c:\\x", true, L"c:\\x", false, false },
+		{ L"\\??\\UNC\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
+		{ L"\\??\\unc\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
+		{ L"system32\\x", true, L"c:\\windows\\system32\\x", false, false },
+		{ L"\\Users\\x", true, L"c:\\Users\\x", false, false },
+		{ L"\\windows", true, L"c:\\windows", false, false },
+		{ L"x:\\", false, nullptr, false, false },
+
+		// Win32 forms that start with `\\` are returned as they are
+		{ L"\\\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
+		{ L"\\\\192.168.1.1\\share\\x", true, L"\\\\192.168.1.1\\share\\x", true, false },
+		{ L"\\\\?\\C:\\x", true, L"\\\\?\\C:\\x", false, false },
+		{ L"\\\\?\\UNC\\srv\\share\\x", true, L"\\\\?\\UNC\\srv\\share\\x", true, false },
+		{ L"\\\\.\\UNC\\srv\\share\\x", true, L"\\\\.\\UNC\\srv\\share\\x", true, false },
+		{ L"\\\\.\\PhysicalDrive0", true, L"\\\\.\\PhysicalDrive0", false, false },
+		{ L"\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x", true, L"\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x", false, false },
+		{ L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x", false, false },
+		{ L"\\\\?\\GLOBALROOT\\Device\\Mup\\srv\\share\\x", true, L"\\\\?\\GLOBALROOT\\Device\\Mup\\srv\\share\\x", true, false },
+		{ L"\\\\.\\GLOBALROOT\\Device\\Mup\\s\\x", true, L"\\\\.\\GLOBALROOT\\Device\\Mup\\s\\x", true, false },
+		{ L"\\\\?\\GLOBALROOT\\??\\UNC\\s\\x", true, L"\\\\?\\GLOBALROOT\\??\\UNC\\s\\x", true, false },
+		{ L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy2\\x", true, L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy2\\x", false, false },
+		{ L"\\\\", true, L"\\\\", false, false },
+		{ L"\\\\?", true, L"\\\\?", false, false },
+		{ L"\\\\.", true, L"\\\\.", false, false },
+
+		// mup and network provider devices
+		{ L"\\Device\\Mup\\192.168.0.1\\x", true, L"\\\\192.168.0.1\\x", true, false },
+		{ L"\\Device\\MUP\\192.168.0.1\\x", true, L"\\\\192.168.0.1\\x", true, false },
+		{ L"\\device\\mup\\192.168.0.1\\x", true, L"\\\\192.168.0.1\\x", true, false },
+		{ L"\\Device\\Mup", false, nullptr, true, false },		// no server: not a file path
+		{ L"\\Device\\Mup\\", false, nullptr, true, false },
+		{ L"\\Device\\MupX\\a", false, nullptr, false, false },
+		{ L"\\Device\\LanmanRedirectorFoo\\a", false, nullptr, false, false },
+		{ L"\\Device\\LanmanRedirector\\;Z:0000000000012345\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
+		{ L"\\device\\lanmanredirector\\;z:0000000000012345\\srv\\share\\x", true, L"\\\\srv\\share\\x", true, false },
+		{ L"\\Device\\LanmanRedirector\\;Z:0000000000012345", false, nullptr, true, false },
+		// mup output is lowercased (existing behaviour); results that are still
+		// NT device paths are returned in the \\?\GLOBALROOT form
+		{ L"\\Device\\WebDavRedirector\\192.168.0.1\\DavWWWRoot\\", true, L"\\\\192.168.0.1\\davwwwroot\\", true, false },
+		{ L"\\Device\\RdpDr\\;:1\\192.168.59.134\\IPC$\\", true, L"\\\\192.168.59.134\\ipc$\\", true, false },
+		{ L"\\Device\\Mup\\; Csc\\.\\.\\", true, L"\\\\?\\GLOBALROOT\\Device\\csc\\.\\.\\", true, false },
+		{ L"\\Device\\Mup\\;          WebDavRedirector\\", true, L"\\\\?\\GLOBALROOT\\Device\\webdavredirector\\", true, false },
+		{ L"\\Device\\Mup\\; RdpDr\\; :1\\192.168.59.134\\IPC$\\", true, L"\\\\192.168.59.134\\ipc$\\", true, false },
+		{ L"\\Device\\Mup\\; LanmanRedirector\\; z:000000000008112d\\10.10.10.10\\dbg\\", true, L"\\\\10.10.10.10\\dbg\\", true, false },
+
+		// truncated mup paths fail instead of throwing
+		{ L"\\Device\\Mup\\;RdpDr\\;:1", false, nullptr, true, false },
+		{ L"\\Device\\Mup\\;   ", false, nullptr, true, false },
+		{ L"\\Device\\Mup\\;", false, nullptr, true, false },
+		{ L"\\Device\\Mup\\;\\", false, nullptr, true, false },
+		{ L"\\Device\\LanmanRedirector\\;Z:123\\", false, nullptr, true, false },
+
+		// unknown devices
+		{ L"\\Device\\Unknown\\aaaa.exe", false, nullptr, false, false },
+		{ L"\\Device\\Floppy0\\temp\\123.txt", false, nullptr, false, false },
+	};
+
+	NameConverter nc;
+	load_test_name_converter(nc);
+
+	uint32_t fail_count = 0;
+	for (const auto& c : cases)
+	{
+		std::wstring out;
+		bool ret = false;
+		try
+		{
+			ret = nc.get_canon_name(c.in, out);
+		}
+		catch (const std::exception& e)
+		{
+			log_err "[FAIL] get_canon_name() threw. in=%ws, what=%s", c.in, e.what() log_end;
+			++fail_count;
+			continue;
+		}
+
+		bool network = nc.is_network_path(c.in);
+		bool removable = nc.is_removable_drive(c.in);
+
+		// A successful result must never be root-relative (`\x`): CreateFileW
+		// would resolve it against the current drive.
+		bool root_relative = (true == ret && out.size() >= 1 && L'\\' == out[0] &&
+							  (out.size() < 2 || L'\\' != out[1]));
+
+		bool ok = (ret == c.ret) &&
+				  (true != root_relative) &&
+				  (true != c.ret || 0 == wcscmp(c.out, out.c_str())) &&
+				  (network == c.network) &&
+				  (removable == c.removable);
+		if (true != ok)
+		{
+			log_err
+				"[FAIL] in=%ws: ret=%d (want %d), out=%ws (want %ws), "
+				"network=%d (want %d), removable=%d (want %d)",
+				c.in,
+				ret, c.ret,
+				out.c_str(), (nullptr != c.out) ? c.out : L"-",
+				network, c.network,
+				removable, c.removable
+				log_end;
+			++fail_count;
+		}
+		else
+		{
+			log_info "[pass] %ws -> %ws", c.in, out.c_str() log_end;
+		}
+	}
+
+	log_info "test_NameConverter_table: %u cases, %u failed",
+		(uint32_t)(sizeof(cases) / sizeof(cases[0])),
+		fail_count
+		log_end;
+	return 0 == fail_count;
+}
+
+/// @brief  Checks on this machine that CreateFileW opens a path of the form
+///         `\\?\GLOBALROOT\Device\<volume>\...`, the form get_canon_name returns
+///         for NT device paths it cannot map to a drive letter.
+///         Run with: mylib.exe /test_name_converter
+/// @return true when CreateFileW succeeds
+bool test_NameConverter_globalroot_open()
+{
+	wchar_t system_drive[MAX_PATH] = { 0 };
+	DWORD cch = GetEnvironmentVariableW(L"SystemDrive", system_drive, MAX_PATH);
+	if (0 == cch || cch >= MAX_PATH)
+	{
+		log_err "[FAIL] GetEnvironmentVariableW(SystemDrive) failed. gle=%u",
+			GetLastError()
+			log_end;
+		return false;
+	}
+
+	wchar_t device_name[MAX_PATH] = { 0 };
+	if (0 == QueryDosDeviceW(system_drive, device_name, MAX_PATH))
+	{
+		log_err "[FAIL] QueryDosDeviceW(%ws) failed. gle=%u",
+			system_drive,
+			GetLastError()
+			log_end;
+		return false;
+	}
+
+	std::wstring path = L"\\\\?\\GLOBALROOT";
+	path += device_name;
+	path += L"\\Windows\\System32\\kernel32.dll";
+
+	HANDLE file = CreateFileW(path.c_str(),
+							  FILE_READ_ATTRIBUTES,
+							  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+							  nullptr,
+							  OPEN_EXISTING,
+							  FILE_ATTRIBUTE_NORMAL,
+							  nullptr);
+	if (INVALID_HANDLE_VALUE == file)
+	{
+		log_err "[FAIL] CreateFileW(%ws) failed. gle=%u",
+			path.c_str(),
+			GetLastError()
+			log_end;
+		return false;
+	}
+	CloseHandle(file);
+
+	log_info "[pass] CreateFileW(%ws) opened", path.c_str() log_end;
+	return true;
+}
+
+/// @brief  A NameConverter whose load steps return fixed lists and may fail.
+class FailingLoadNameConverter : public NameConverter
+{
+public:
+	bool fail_dos = false;
+	bool fail_mup = false;
+
+protected:
+	bool load_env_values(_Inout_ std::wstring& system_drive,
+						 _Inout_ std::wstring& system_root) override
+	{
+		UNREFERENCED_PARAMETER(system_drive);
+		UNREFERENCED_PARAMETER(system_root);
+		return true;
+	}
+
+	bool update_dos_device_prefixes(
+		_Out_ std::list<std::unique_ptr<DosDeviceInfo>>& dos_devices) override
+	{
+		dos_devices.clear();
+		dos_devices.push_back(std::make_unique<DosDeviceInfo>(
+			L"x:", L"\\Device\\HarddiskVolume9\\", DRIVE_FIXED, nullptr));
+		return true != fail_dos;
+	}
+
+	bool update_mup_device_prefixes(_Out_ std::list<std::wstring>& mup_devices) override
+	{
+		mup_devices.clear();
+		mup_devices.push_back(L"\\Device\\NewProvider");
+		return true != fail_mup;
+	}
+};
+
+/// @brief  A failed reload keeps the previous device lists and the loaded state.
+///         실행: mylib.exe /test_name_converter
+bool test_NameConverter_failed_reload_keeps_state()
+{
+	uint32_t fail_count = 0;
+	for (int step = 0; step < 2; ++step)
+	{
+		FailingLoadNameConverter nc;
+		load_test_name_converter(nc);
+		nc.fail_dos = (0 == step);
+		nc.fail_mup = (1 == step);
+
+		std::wstring out;
+		bool reloaded = nc.load(true);
+		bool old_volume = nc.get_canon_name(L"\\Device\\HarddiskVolume3\\x", out) &&
+						  0 == _wcsicmp(out.c_str(), L"c:\\x");
+		bool new_volume = nc.get_canon_name(L"\\Device\\HarddiskVolume9\\x", out);
+		bool old_mup = nc.is_network_path(L"\\Device\\Mup\\srv\\share");
+		bool new_mup = nc.is_network_path(L"\\Device\\NewProvider\\srv\\share");
+		bool still_loaded = nc.load(false);
+
+		if (false != reloaded || true != old_volume || false != new_volume ||
+			true != old_mup || false != new_mup || true != still_loaded)
+		{
+			log_err
+				"[FAIL] failed reload (%ws step): reloaded=%d, old_volume=%d, "
+				"new_volume=%d, old_mup=%d, new_mup=%d, still_loaded=%d",
+				(0 == step) ? L"dos" : L"mup",
+				reloaded, old_volume, new_volume, old_mup, new_mup, still_loaded
+				log_end;
+			++fail_count;
+		}
+	}
+
+	// A reload that succeeds replaces the lists.
+	{
+		FailingLoadNameConverter nc;
+		load_test_name_converter(nc);
+
+		std::wstring out;
+		bool reloaded = nc.load(true);
+		bool new_volume = nc.get_canon_name(L"\\Device\\HarddiskVolume9\\x", out) &&
+						  0 == _wcsicmp(out.c_str(), L"x:\\x");
+		bool old_volume = nc.get_canon_name(L"\\Device\\HarddiskVolume3\\x", out);
+		bool new_mup = nc.is_network_path(L"\\Device\\NewProvider\\srv\\share");
+		if (true != reloaded || true != new_volume || false != old_volume || true != new_mup)
+		{
+			log_err
+				"[FAIL] successful reload: reloaded=%d, new_volume=%d, old_volume=%d, new_mup=%d",
+				reloaded, new_volume, old_volume, new_mup
+				log_end;
+			++fail_count;
+		}
+	}
+
+	log_info "test_NameConverter_failed_reload_keeps_state: %u failed", fail_count log_end;
+	return 0 == fail_count;
 }
 
 
@@ -4280,7 +4600,11 @@ int _tmain(int argc, _TCHAR* argv[])
 			if (argc == 3 && (0 == _wcsicmp(&argv[1][1], L"filetime_to_str")))
 			{
 				uint64_t ftime;
-				if (true != wstr_to_uint64(argv[2], ftime))
+#pragma warning(push)
+#pragma warning(disable: 4996)	// wstr_to_uint64() is deprecated
+				bool converted = wstr_to_uint64(argv[2], ftime);
+#pragma warning(pop)
+				if (true != converted)
 				{
 					log_err "wstr_to_uint64() failed. str=%ws",
 						argv[2]
@@ -4344,6 +4668,23 @@ int _tmain(int argc, _TCHAR* argv[])
 						log_end;
 				}
 			}
+			//
+			//	mylib.exe /test_name_converter
+			//	NameConverter 테스트만 실행하고, 실패하면 1 을 리턴한다.
+			//
+			else if (argc == 2 && (0 == _wcsicmp(&argv[1][1], L"test_name_converter")))
+			{
+				LogConfig log_config;
+				log_config.log_to = LOG_TO_CONSOLE;
+				log_config.use_async_file = false;
+				log_initialize(log_config);
+
+				bool table_ok = test_NameConverter_table();
+				bool reload_ok = test_NameConverter_failed_reload_keeps_state();
+				bool open_ok = test_NameConverter_globalroot_open();
+				log_finalize();
+				return (table_ok && reload_ok && open_ok) ? 0 : 1;
+			}
 			else
 			{
 				log_err
@@ -4351,7 +4692,9 @@ int _tmain(int argc, _TCHAR* argv[])
 					"%ws /?	show help \n"\
 					"%ws /filetime_to_str 131618627540824506\n"\
 					"%ws /ip_to_netint 192.168.0.1\n"\
-					"%ws /session_info \n",
+					"%ws /session_info \n"\
+					"%ws /test_name_converter \n",
+					argv[0],
 					argv[0],
 					argv[0],
 					argv[0],

@@ -11,6 +11,10 @@
 **/
 #pragma once
 #include <mutex>
+#include <list>
+#include <memory>
+#include <string>
+#include <vector>
 #include "_MyLib/src/Win32Utils.h"
 #include "_MyLib/src/RegistryUtil.h"
 #include <Winnetwk.h>
@@ -18,6 +22,7 @@
 
 #define _mup_path		L"\\Device\\Mup"
 #define _device_path	L"\\Device\\"
+#define _global_root_prefix	L"\\\\?\\GLOBALROOT"
 
 
 typedef class DosDeviceInfo
@@ -74,6 +79,21 @@ public:
 
 	bool load(_In_ bool force_reload);
 
+	/// @brief  Load the converter from the given values instead of the machine state.
+	///         A later `load(false)` keeps these values; `load(true)` reads the machine.
+	///         Tests use this to run the conversion logic without machine state.
+	/// @param  system_drive    %SystemDrive% (e.g. `c:`)
+	/// @param  system_root     %SystemRoot% (e.g. `c:\windows`)
+	/// @param  dos_devices     drive letter to device name entries; a device name
+	///                         without a trailing `\` gets one
+	/// @param  mup_devices     network provider device names (e.g. `\Device\Mup`);
+	///                         a trailing `\` is removed
+	/// @return true always
+	bool load_with(_In_ const wchar_t* system_drive,
+				   _In_ const wchar_t* system_root,
+				   _In_ const std::vector<DosDeviceInfo>& dos_devices,
+				   _In_ const std::vector<std::wstring>& mup_devices);
+
     bool get_canon_name(_In_ const wchar_t* file_name, _Out_ std::wstring& canonical_file_name);
 	bool get_nt_path_by_dos_path(_In_ const wchar_t* dos_path, _Out_ std::wstring& nt_device_path);
 	bool get_device_name_by_drive_letter(_In_ const wchar_t* drive_letter, _Out_ std::wstring& device_name);
@@ -109,9 +129,33 @@ private:
     std::list<std::wstring> _mup_devices;
 
     bool resolve_device_prefix(_In_ const wchar_t* file_name, _Out_ std::wstring& resolved_file_name);
-	bool load_env_values();
-    bool update_dos_device_prefixes();
-    bool update_mup_device_prefixes();
+
+protected:
+	//	The load steps fill the given lists and leave the members alone, so a
+	//	failed reload keeps the previous state. Virtual so a test can make a
+	//	step fail.
+
+	/// @brief  Read %SystemDrive% and %SystemRoot%. A value that cannot be read
+	///         is left as it is.
+	/// @param  system_drive    in: the current value, out: %SystemDrive% in lowercase
+	/// @param  system_root     in: the current value, out: %SystemRoot% in lowercase
+	/// @return true always
+	virtual bool load_env_values(_Inout_ std::wstring& system_drive,
+								 _Inout_ std::wstring& system_root);
+
+	/// @brief  Build the drive letter to device name list of this machine.
+	/// @param  dos_devices     cleared, then filled with one entry per drive letter
+	/// @return true on success, false when the drive letters or a device name
+	///         cannot be read
+	virtual bool update_dos_device_prefixes(
+		_Out_ std::list<std::unique_ptr<DosDeviceInfo>>& dos_devices);
+
+	/// @brief  Build the network provider device list (`\Device\Mup` and the
+	///         providers in the registry NetworkProvider order).
+	/// @param  mup_devices     cleared, then filled with device names that have
+	///                         no trailing `\`
+	/// @return true on success, false when the provider list cannot be read
+	virtual bool update_mup_device_prefixes(_Out_ std::list<std::wstring>& mup_devices);
 } *PNameConverter;
 
 
