@@ -14,6 +14,52 @@
 #include "_MyLib/src/nt_name_conv.h"
 #include "_MyLib/src/Singleton.h"
 
+/// @brief  Remove the trailing `\` of a network provider device name
+///         (`\Device\RdpDr\` -> `\Device\RdpDr`), so a prefix check can
+///         require the boundary itself.
+static std::wstring normalize_mup_device_name(_In_ const std::wstring& device_name)
+{
+	std::wstring normalized = device_name;
+	while (!normalized.empty() && normalized.back() == L'\\')
+	{
+		normalized.pop_back();
+	}
+	return normalized;
+}
+
+/// @brief  `path` starts with `device` (case-insensitive) and the next
+///         character is `\` or the end of the string.
+///         `\Device\Mup\a`, `\Device\Mup` match `\Device\Mup`;
+///         `\Device\MupX\a` does not.
+static bool has_device_prefix(_In_ const wchar_t* path, _In_ const std::wstring& device)
+{
+	size_t len = device.size();
+	if (0 == len) return false;
+
+	//	_wcsnicmp() returns 0 only when `path` has at least `len` characters,
+	//	so path[len] is in bounds.
+	if (0 != _wcsnicmp(path, device.c_str(), len)) return false;
+	return (path[len] == L'\0' || path[len] == L'\\');
+}
+
+/// @brief  Length of the device part of an NT name: the characters before
+///         the third `\`, or the whole string when it has fewer.
+///         `\Device\HarddiskVolume4\Windows` -> 23 (`\Device\HarddiskVolume4`)
+///         `\Device\HarddiskVolume4`         -> 23
+static size_t device_part_length(_In_ const wchar_t* nt_name)
+{
+	uint32_t met_count = 0;
+	size_t i = 0;
+	for (i = 0; nt_name[i] != L'\0'; ++i)
+	{
+		if (nt_name[i] == L'\\')
+		{
+			if (++met_count == 3) break;
+		}
+	}
+	return i;
+}
+
 
 /// @brief  
 bool NameConverter::load(_In_ bool force_reload)
@@ -21,30 +67,81 @@ bool NameConverter::load(_In_ bool force_reload)
 	std::lock_guard<std::mutex> lock(_lock);
 	if (true == _loaded && true != force_reload) return true;
 		
-	do
+	//
+	//	Build the new state in locals and swap it in only when every step
+	//	succeeds. A failed reload keeps the previous lists and `_loaded`.
+	//
+	std::wstring system_drive = _system_drive;
+	std::wstring system_root = _system_root;
+	if (true != load_env_values(system_drive, system_root))
 	{
-		if (true != load_env_values())
-		{
-			log_err "load_env_values() failed. " log_end;
-			return false;
-		}
+		log_err "load_env_values() failed. " log_end;
+		return false;
+	}
 
-		if (true != update_dos_device_prefixes())
-		{
-			log_err "update_dos_device_prefixes() failed." log_end;
-			return false;
-		}
+	std::list<std::unique_ptr<DosDeviceInfo>> dos_devices;
+	if (true != update_dos_device_prefixes(dos_devices))
+	{
+		log_err "update_dos_device_prefixes() failed." log_end;
+		return false;
+	}
 
-		if (true != update_mup_device_prefixes())
-		{
-			log_err "update_mup_device_prefixes() failed." log_end;
-			return false;
-		}
+	std::list<std::wstring> mup_devices;
+	if (true != update_mup_device_prefixes(mup_devices))
+	{
+		log_err "update_mup_device_prefixes() failed." log_end;
+		return false;
+	}
 
-		_loaded = true;
-	} while (false);
-		
-	return _loaded;
+	_system_drive.swap(system_drive);
+	_system_root.swap(system_root);
+	_dos_devices.swap(dos_devices);
+	_mup_devices.swap(mup_devices);
+	_loaded = true;
+	return true;
+}
+
+/// @brief  Load the converter from the given values instead of the machine state.
+bool
+NameConverter::load_with(
+	_In_ const wchar_t* system_drive,
+	_In_ const wchar_t* system_root,
+	_In_ const std::vector<DosDeviceInfo>& dos_devices,
+	_In_ const std::vector<std::wstring>& mup_devices
+	)
+{
+	std::list<std::unique_ptr<DosDeviceInfo>> new_dos_devices;
+	for (const auto& ddi : dos_devices)
+	{
+		std::wstring device_name = ddi._device_name;
+		if (device_name.empty() || device_name.back() != L'\\')
+		{
+			device_name += L"\\";
+		}
+		new_dos_devices.push_back(
+			std::make_unique<DosDeviceInfo>(ddi._logical_drive.c_str(),
+											device_name.c_str(),
+											ddi._drive_type,
+											ddi._network_name.c_str()));
+	}
+
+	std::list<std::wstring> new_mup_devices;
+	for (const auto& mup_device : mup_devices)
+	{
+		std::wstring device_name = normalize_mup_device_name(mup_device);
+		if (!device_name.empty())
+		{
+			new_mup_devices.push_back(device_name);
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(_lock);
+	_system_drive = to_lower_string(std::wstring(nullptr != system_drive ? system_drive : L""));
+	_system_root = to_lower_string(std::wstring(nullptr != system_root ? system_root : L""));
+	_dos_devices.swap(new_dos_devices);
+	_mup_devices.swap(new_mup_devices);
+	_loaded = true;
+	return true;
 }
 
 /// @brief  nt path name 을 dos path name 으로 변환한다. 
@@ -73,6 +170,11 @@ bool NameConverter::load(_In_ bool force_reload)
 ///			\Device\CdRom0\temp\123.txt -> \Device\CdRom0\temp\123.txt
 ///		
 ///			\Device\HarddiskVolumeShadowCopy222 -> \Device\HarddiskVolumeShadowCopy222
+///
+///			\??\UNC\server\share\x -> \\server\share\x
+///
+///			`\\` 로 시작하는 Win32 경로는 그대로 리턴한다.
+///				\\server\share\x, \\?\C:\x, \\?\UNC\server\share\x, \\.\PhysicalDrive0
 ///
 ///			볼륨 네임 또는 디바이스 네임이 없는 root 경로 접근인 경우 %SystemDrive% 를 붙여준다. 
 ///			(알지 못하는 형태이고, `\` 로 시작하는 경로명의 경우)
@@ -108,6 +210,16 @@ NameConverter::get_canon_name(
 	//
     else if (true == lstrnicmp(file_name, L"\\??\\"))
     {
+		//
+		//	"\??\UNC\server\share" is the NT form of "\\server\share".
+		//
+		if (true == lstrnicmp(file_name, L"\\??\\UNC\\"))
+		{
+			canonical_file_name = L"\\\\";
+			canonical_file_name += &file_name[8];
+			return true;
+		}
+
         cch_canon_file = cch_file_name - 4;
 		wchar_ptr canon_file(
 			(wchar_t*)malloc((cch_canon_file + 1) * sizeof(wchar_t)), 
@@ -181,6 +293,16 @@ NameConverter::get_canon_name(
 	//	\Users -> c:\Users
 	//	...
 	//
+	//	A path that starts with `\\` is already a Win32 path; return it as is
+	//	(\\server\share, \\?\C:\, \\?\UNC\server\share, \\.\PhysicalDrive0 ...).
+	//	Prepending %SystemDrive% would make `c:\\server\share`, which is no path.
+	//	The `\\?\` and `\\.\` prefixes are not stripped here.
+	//
+	else if (file_name[0] == L'\\' && file_name[1] == L'\\')
+	{
+		canonical_file_name = file_name;
+		return true;
+	}
 	else if (file_name[0] == L'\\')
 	{
 		std::wstringstream strm;
@@ -209,31 +331,23 @@ NameConverter::is_removable_drive(
 	if (!load(false)) return false;
 
 	//
-	//	비교할 문자열 길이를 계산
-	//	input: \Device\HarddiskVolume4\
-	//        ^      ^               ^  : `\` 를 3번 만날때까지의 길이를 구한다. (`\` 포함)
-	//                                    `\' 를 빼면 Volume44 == Volume4 가 동일함으로 인식될 수 있음
+	//	Compare the device part of nt_name: the characters before the third `\`.
 	//
-	//	ex) \\Device\\HarddiskVolume4\\Windows -> \\Device\\HarddiskVolume4\\
-	//      \\Device\\HarddiskVolume4          -> \\Device\\HarddiskVolume4
-	//      \\Device\\HarddiskVolume455\\xyz   -> \\Device\\HarddiskVolume455\\
+	//	ex) \Device\HarddiskVolume4\Windows -> \Device\HarddiskVolume4
+	//      \Device\HarddiskVolume4         -> \Device\HarddiskVolume4
+	//      \Device\HarddiskVolume455\xyz   -> \Device\HarddiskVolume455
 	//
-	uint32_t cmp_count = 0;
-	uint32_t met_count = 0;
-	uint32_t max_count = (uint32_t)wcslen(nt_name);
-	for (cmp_count = 0; cmp_count <= max_count; ++cmp_count)
-	{
-		if (met_count == 3) break;
-		if (nt_name[cmp_count] == L'\\')
-		{
-			++met_count;
-		}
-	}
+	//	_device_name always ends with `\` (`\device\harddiskvolume4\`), so it
+	//	must be one character longer than the device part and match it; the
+	//	length check keeps Volume4 from matching Volume44.
+	//
+	size_t cmp_count = device_part_length(nt_name);
 
 	std::lock_guard<std::mutex> lock(_lock);
 	for (const auto& drive_info : _dos_devices)
 	{
-		if (0 != _wcsnicmp(drive_info->_device_name.c_str(),
+		if (drive_info->_device_name.size() != cmp_count + 1 ||
+			0 != _wcsnicmp(drive_info->_device_name.c_str(),
 						   nt_name,
 						   cmp_count))
 		{
@@ -246,9 +360,15 @@ NameConverter::is_removable_drive(
 	return false;
 }
 
-/// @brief  nt_name( ex. \\Device\\Mup\\192.168.153.144\\sfr022\\ ) 
+/// @brief  nt_name( ex. \\Device\\Mup\\192.168.153.144\\sfr022\\ )
 ///         이 network 이면 true 를 리턴한다.
-///			만일 nt_name 이 알수 없는 이름이라면  false 를 리턴한다. 
+///			만일 nt_name 이 알수 없는 이름이라면  false 를 리턴한다.
+///
+///			true : \Device\Mup\..., 등록된 network provider device (\Device\LanmanRedirector\...),
+///			       \\server\share, \\?\UNC\..., \\.\UNC\..., \??\UNC\...,
+///			       \\?\GLOBALROOT\Device\Mup\...
+///			false: \\?\C:\, \\?\Volume{...}\, \\.\PhysicalDrive0, 그 밖의 \\?\GLOBALROOT\...
+///			network drive 로 매핑된 drive letter (Z:\) 는 판단하지 않는다.
 bool
 NameConverter::is_network_path(
 	_In_ const wchar_t* nt_name
@@ -257,21 +377,48 @@ NameConverter::is_network_path(
 	_ASSERTE(NULL != nt_name);
 	if (NULL == nt_name) return false;
 
+	//
+	//	UNC forms: \\?\UNC\server\share, \\.\UNC\server\share, \??\UNC\server\share
+	//
+	if (true == lstrnicmp(nt_name, L"\\\\?\\UNC\\") ||
+		true == lstrnicmp(nt_name, L"\\\\.\\UNC\\") ||
+		true == lstrnicmp(nt_name, L"\\??\\UNC\\"))
+	{
+		return true;
+	}
+
+	//
+	//	\\?\GLOBALROOT\Device\... is an NT device path behind a Win32 prefix:
+	//	check the device path. Other `\\?\` and `\\.\` paths (\\?\C:\,
+	//	\\?\Volume{...}\, \\.\PhysicalDrive0) are local. Any other `\\` path
+	//	is \\server\share.
+	//	A mapped drive letter (Z:\) is not checked here.
+	//
+	const wchar_t* device_path = nt_name;
+	if (true == lstrnicmp(nt_name, L"\\\\?\\GLOBALROOT\\"))
+	{
+		device_path = &nt_name[wcslen(L"\\\\?\\GLOBALROOT")];
+	}
+	else if (nt_name[0] == L'\\' && nt_name[1] == L'\\')
+	{
+		if ((nt_name[2] == L'?' || nt_name[2] == L'.') && nt_name[3] == L'\\')
+		{
+			return false;
+		}
+		return (nt_name[2] != L'\0' && nt_name[2] != L'\\');
+	}
+
 	if (!load(false)) return false;
 
 	std::lock_guard<std::mutex> lock(_lock);
 	for (const auto& mup_device : _mup_devices)
 	{
-		if (0 != _wcsnicmp(mup_device.c_str(),
-						   nt_name,
-						   mup_device.length()))
+		if (has_device_prefix(device_path, mup_device))
 		{
-			continue;
+			return true;
 		}
-
-		return true;
 	}
-	
+
 	return false;
 }
 
@@ -565,7 +712,7 @@ NameConverter::resolve_device_prefix(
 	//
 	// #0, \Device\HarddiskVolumeShadowCopy 라면 그대로 리턴한다.
 	//
-	if (lstrnicmp(L"\\Device\\HarddiskVolumeShadowCopy", small_rfn.c_str(), true))
+	if (lstrnicmp(small_rfn.c_str(), L"\\Device\\HarddiskVolumeShadowCopy", true))
 	{
 		resolved_file_name = file_name;
 		return true;
@@ -617,13 +764,23 @@ NameConverter::resolve_device_prefix(
 	//		   2개인 경우 앞에 \\Device prefix 추가
 	//				ex)	\Device\Mup\; RdpDr\; :1\192.168.59.134\IPC$\	-> \\192.168.59.134\IPC$\
 	//				ex)	\Device\Mup\; RdpDr\; :xxxx\192.168.59.134\IPC$\-> \\192.168.59.134\IPC$\
+	//		   provider device (not \Device\Mup) 에 ';' 가 1개인 경우 `;` 다음 첫 `\` 까지 제거
+	//				ex)	\Device\LanmanRedirector\;Z:000000000008112d\192.168.153.144\sfr022\
+	//																	-> \\192.168.153.144\sfr022\
+	//				ex)	\Device\RdpDr\;:1\192.168.59.134\IPC$\			-> \\192.168.59.134\IPC$\
+	//
+	//	Device names compare case-insensitively and must end at `\` or the end of
+	//	the name (\Device\MupX is not \Device\Mup). A truncated name fails.
 	//
 	for (const auto& mup_device : _mup_devices)
 	{
-		if (0 != revised_file_name.find(mup_device))
+		if (!has_device_prefix(revised_file_name.c_str(), mup_device))
 		{
 			continue;
 		}
+
+		bool is_default_mup = (0 == _wcsicmp(mup_device.c_str(), _mup_path));
+		resolved_file_name.clear();
 
 		auto ltokens = split_string_w(small_rfn, L";", true);
 		std::vector<std::wstring> tokens(ltokens.cbegin(), ltokens.cend());
@@ -645,6 +802,14 @@ NameConverter::resolve_device_prefix(
 			case 2:
 			{
 				mup_path = tokens[1];
+				if (true != is_default_mup)
+				{
+					//	\Device\<Provider>\;<X:><LogonId>\server\share
+					pos = mup_path.find(L'\\');
+					resolved_file_name = L"\\";
+					break;
+				}
+
 				pos = mup_path.find_first_not_of(L" ");
 
 				if (std::string::npos == mup_path.find(_device_path))
@@ -670,6 +835,15 @@ NameConverter::resolve_device_prefix(
 			}
 		}
 
+		//	A truncated name (`\Device\Mup\;RdpDr\;:1`, `\Device\Mup\;` + spaces)
+		//	has nothing left to convert.
+		if (std::wstring::npos == pos || pos > mup_path.size())
+		{
+			log_err "invalid mup path, nt_name=%ws", file_name log_end;
+			resolved_file_name.clear();
+			return false;
+		}
+
 		resolved_file_name += mup_path.substr(pos, mup_path.size());
 		return true;
 	}
@@ -678,17 +852,21 @@ NameConverter::resolve_device_prefix(
     return false;
 }
 
-/// @brief 
-bool NameConverter::load_env_values()
+/// @brief  %SystemDrive%, %SystemRoot% 를 읽는다. 읽지 못한 값은 그대로 둔다.
+bool
+NameConverter::load_env_values(
+	_Inout_ std::wstring& system_drive,
+	_Inout_ std::wstring& system_root
+	)
 {
 	std::wstring value;
 
 	//
 	//	%SystemDrive% 환경변수 읽기
-	// 
+	//
 	if (get_environment_value(L"%SystemDrive%", value))
 	{
-		_system_drive = to_lower_string(value);
+		system_drive = to_lower_string(value);
 	}
 
 	//
@@ -696,20 +874,20 @@ bool NameConverter::load_env_values()
 	//
 	if (get_environment_value(L"%SystemRoot%", value))
 	{
-		_system_root = to_lower_string(value);
+		system_root = to_lower_string(value);
 	}
-	
+
 	return true;
 }
 
 
-/// @brief  
-bool NameConverter::update_dos_device_prefixes()
+/// @brief  드라이브 레터별 device name 목록을 dos_devices 에 채운다.
+bool
+NameConverter::update_dos_device_prefixes(
+	_Out_ std::list<std::unique_ptr<DosDeviceInfo>>& dos_devices
+	)
 {
-	//
-	//	Clear first
-	//
-	_dos_devices.clear();
+	dos_devices.clear();
 
 	// 시스템에 매핑되어있는 드라이브 목록을 구한다. 
 	// 
@@ -787,8 +965,8 @@ bool NameConverter::update_dos_device_prefixes()
             }
         }
 
-        // _drive_table 에 등록한다. 
-		_dos_devices.push_back(
+        // _drive_table 에 등록한다.
+		dos_devices.push_back(
 			std::make_unique<DosDeviceInfo>(dos_device_name,
 											nt_device.c_str(),
 											drive_type,
@@ -799,14 +977,14 @@ bool NameConverter::update_dos_device_prefixes()
     return true;
 }
 
-/// @brief  등록된 MUP device 이름들을 읽어온다. 
+/// @brief  등록된 MUP device 이름들을 mup_devices 에 읽어온다.
 ///         https://msdn.microsoft.com/windows/hardware/drivers/ifs/support-for-unc-naming-and-mup
-bool NameConverter::update_mup_device_prefixes()
+bool
+NameConverter::update_mup_device_prefixes(
+	_Out_ std::list<std::wstring>& mup_devices
+	)
 {
-	//
-	//	Clear first
-	//
-	_mup_devices.clear();
+	mup_devices.clear();
 
 	const wchar_t* order_key =
 		L"System\\CurrentControlSet\\Control"
@@ -842,7 +1020,7 @@ bool NameConverter::update_mup_device_prefixes()
 		}
 	}	
 
-    _mup_devices.push_back(L"\\Device\\Mup");       // default mup device
+    mup_devices.push_back(L"\\Device\\Mup");       // default mup device
 
     // #2, provider 의 device 이름을 가져온다. 
     // 
@@ -882,7 +1060,12 @@ bool NameConverter::update_mup_device_prefixes()
             continue;
         }
 
-        _mup_devices.push_back(device_name);
+        device_name = normalize_mup_device_name(device_name);
+        if (device_name.empty())
+        {
+            continue;
+        }
+        mup_devices.push_back(device_name);
     }
 	
     return true;

@@ -11,6 +11,10 @@
 **/
 #pragma once
 #include <mutex>
+#include <list>
+#include <memory>
+#include <string>
+#include <vector>
 #include "_MyLib/src/Win32Utils.h"
 #include "_MyLib/src/RegistryUtil.h"
 #include <Winnetwk.h>
@@ -74,6 +78,21 @@ public:
 
 	bool load(_In_ bool force_reload);
 
+	/// @brief  Load the converter from the given values instead of the machine state.
+	///         A later `load(false)` keeps these values; `load(true)` reads the machine.
+	///         Tests use this to run the conversion logic without machine state.
+	/// @param  system_drive    %SystemDrive% (e.g. `c:`)
+	/// @param  system_root     %SystemRoot% (e.g. `c:\windows`)
+	/// @param  dos_devices     drive letter to device name entries; a device name
+	///                         without a trailing `\` gets one
+	/// @param  mup_devices     network provider device names (e.g. `\Device\Mup`);
+	///                         a trailing `\` is removed
+	/// @return true always
+	bool load_with(_In_ const wchar_t* system_drive,
+				   _In_ const wchar_t* system_root,
+				   _In_ const std::vector<DosDeviceInfo>& dos_devices,
+				   _In_ const std::vector<std::wstring>& mup_devices);
+
     bool get_canon_name(_In_ const wchar_t* file_name, _Out_ std::wstring& canonical_file_name);
 	bool get_nt_path_by_dos_path(_In_ const wchar_t* dos_path, _Out_ std::wstring& nt_device_path);
 	bool get_device_name_by_drive_letter(_In_ const wchar_t* drive_letter, _Out_ std::wstring& device_name);
@@ -109,9 +128,16 @@ private:
     std::list<std::wstring> _mup_devices;
 
     bool resolve_device_prefix(_In_ const wchar_t* file_name, _Out_ std::wstring& resolved_file_name);
-	bool load_env_values();
-    bool update_dos_device_prefixes();
-    bool update_mup_device_prefixes();
+
+protected:
+	//	The load steps fill the given lists and leave the members alone, so a
+	//	failed reload keeps the previous state. Virtual so a test can make a
+	//	step fail.
+	virtual bool load_env_values(_Inout_ std::wstring& system_drive,
+								 _Inout_ std::wstring& system_root);
+	virtual bool update_dos_device_prefixes(
+		_Out_ std::list<std::unique_ptr<DosDeviceInfo>>& dos_devices);
+	virtual bool update_mup_device_prefixes(_Out_ std::list<std::wstring>& mup_devices);
 } *PNameConverter;
 
 
