@@ -36,9 +36,19 @@ public:
 	{
 	}
 
+	/// @remarks	콜백 안에서 stop() 을 불렀다면 그 stop() 은 자기 io 태스크를
+	///			기다리지 못하고 돌아왔다. 그래서 다른 스레드에서 도는 소멸자는
+	///			_running 과 상관없이 io 태스크가 끝나기를 기다린 뒤에 멤버
+	///			(io_context, 타이머)를 지운다. 콜백(io 스레드) 안에서의 소멸은
+	///			자기 태스크를 기다릴 수 없으므로 로그만 남긴다.
 	~SteadyTimer()
 	{
 		stop();
+
+		if (true != wait_timer_task())
+		{
+			log_err "SteadyTimer destroyed from its own callback; not waiting for the timer task." log_end;
+		}
 	}
 
 	bool running() { return _running.load(); }
@@ -86,6 +96,7 @@ public:
 			_io_thread_id.store(0);
 			log_info "returned" log_end;
 		});
+		_task_started = true;
 
 		return true;
 	}
@@ -96,7 +107,8 @@ public:
 	///			취소한다. 틱은 같은 잠금 안에서 _running 을 보고 재무장하므로
 	///			취소 뒤에 새 대기가 걸리지 않는다. _callback 은 io 태스크가
 	///			끝난 뒤에만 지운다. 콜백 안에서 부르면 자기 태스크를 기다릴
-	///			수 없으므로 취소만 하고 돌아온다.
+	///			수 없으므로 취소만 하고 돌아온다(다른 스레드의 소멸자가 대신
+	///			기다린다).
 	void stop()
 	{
 		//	compare-exchange 로 한 호출자만 정지를 진행한다.
@@ -121,10 +133,31 @@ public:
 			}
 		}
 
-		if (GetCurrentThreadId() == _io_thread_id.load())
+		if (true != wait_timer_task())
 		{
 			log_err "stop() called from the timer callback; not waiting for the timer task." log_end;
 			return;
+		}
+
+		_interval = 0;
+		_tag = 0;
+		_callback = 0;
+	}
+
+private:
+	/// @brief	io 태스크가 끝나기를 기다린다. 태스크를 만든 적이 없으면 바로
+	///			돌아온다. 예외를 던지지 않는다.
+	/// @return	io 스레드(콜백 안)에서 불려 기다리지 못했으면 false, 그 밖에는 true
+	bool wait_timer_task()
+	{
+		if (true != _task_started)
+		{
+			return true;
+		}
+
+		if (GetCurrentThreadId() == _io_thread_id.load())
+		{
+			return false;
 		}
 
 		try
@@ -139,13 +172,9 @@ public:
 		{
 			log_err "timer task ended with an unknown exception." log_end;
 		}
-
-		_interval = 0;
-		_tag = 0;
-		_callback = 0;
+		return true;
 	}
 
-private:
 	void internal_callback(_In_ const boost::system::error_code& error,
 						   _In_ boost::asio::steady_timer& timer)
 	{
@@ -224,6 +253,9 @@ private:
 	boost::asio::io_context _io_service;
 	boost::asio::steady_timer _timer;
 	concurrency::task<void> _timer_task;
+
+	/// start() 가 _timer_task 를 만들었는지 (기본 생성된 태스크는 기다릴 수 없다).
+	bool _task_started = false;
 } *PSteadyTimer;
 
 
